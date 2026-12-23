@@ -4,8 +4,10 @@ from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
 import auth
+import chat
 import cricket
 import db
+import predictions
 import simulator
 from ws_hub import hub
 
@@ -14,6 +16,7 @@ from ws_hub import hub
 async def lifespan(app: FastAPI):
     await db.init_db()
     await auth.seed_admin()
+    simulator.on_over_complete = predictions.score_over_predictions
     simulator.start_demo_simulator()
     yield
     await simulator.stop_demo_simulator()
@@ -31,6 +34,8 @@ app.add_middleware(
 )
 
 app.include_router(auth.router)
+app.include_router(predictions.router)
+app.include_router(chat.router)
 
 
 @app.get("/api/health")
@@ -135,7 +140,6 @@ async def match_websocket(
     client = await hub.connect(ws, matchId, since, _fetch_balls_since)
     try:
         while True:
-            # Keep connection alive and tolerate client pings/text
             await ws.receive_text()
     except WebSocketDisconnect:
         hub.disconnect(matchId, client)
