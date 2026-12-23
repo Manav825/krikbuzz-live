@@ -1,12 +1,15 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+
+import auth
 import db
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.init_db()
+    await auth.seed_admin()
     yield
     await db.close_db()
 
@@ -20,6 +23,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(auth.router)
 
 
 @app.get("/api/health")
