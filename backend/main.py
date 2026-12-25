@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+import ai_service
 import auth
 import chat
 import cricket
@@ -16,10 +17,17 @@ from ws_hub import hub
 async def lifespan(app: FastAPI):
     await db.init_db()
     await auth.seed_admin()
+
+    # Wire event hooks
     simulator.on_over_complete = predictions.score_over_predictions
+    simulator.on_ball_created = ai_service.handle_ball_commentary
+    simulator.on_innings_complete = ai_service.handle_innings_summary
+    chat.moderate_fn = ai_service.moderate_chat_message
+
     simulator.start_demo_simulator()
     yield
     await simulator.stop_demo_simulator()
+    await ai_service.close_ai_client()
     await db.close_db()
 
 
@@ -36,6 +44,7 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(predictions.router)
 app.include_router(chat.router)
+app.include_router(ai_service.router)
 
 
 @app.get("/api/health")
