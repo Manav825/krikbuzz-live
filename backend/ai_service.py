@@ -1,8 +1,11 @@
 import asyncio
 import json
 import os
+import random
 import re
+import time
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException
 from google import genai
@@ -19,34 +22,73 @@ load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# Quota & idle guards: 0 LLM calls when nobody is watching; paced commentary when live
+COMMENTARY_MIN_INTERVAL_SECONDS = 6.0
+COMMENTARY_EVENT_INTERVAL_SECONDS = 3.0
+ACTIVE_VIEWER_WINDOW_SECONDS = 60.0
+QUOTA_BACKOFF_SECONDS = 45.0
+
 router = APIRouter(prefix="/api/matches", tags=["ai"])
 
-_client: genai.Client | None = None
-# In-memory cache of latest innings highlights: {match_id: [summary_payload, ...]}
+_gemini_client: genai.Client | None = None
+_http_client: httpx.AsyncClient | None = None
 _innings_summaries: dict[str, list[dict]] = {}
+_last_activity: dict[str, float] = {}
+_last_commentary_llm_ts: float = 0.0
+_gemini_backoff_until: float = 0.0
+_groq_backoff_until: float = 0.0
 
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=400)
 
 
-def _get_client() -> genai.Client | None:
-    global _client
+def touch_activity(match_id: str) -> None:
+    """Track active viewers so idle 24/7 loops don't burn LLM quota."""
+    _last_activity[match_id] = time.monotonic()
+
+
+def _is_match_active(match_id: str) -> bool:
+    if hub.client_count(match_id) > 0:
+        return True
+    last_seen = _last_activity.get(match_id, 0.0)
+    return (time.monotonic() - last_seen) <= ACTIVE_VIEWER_WINDOW_SECONDS
+
+
+def _get_gemini_client() -> genai.Client | None:
+    global _gemini_client
     if not GEMINI_API_KEY or GEMINI_API_KEY == "your-gemini-api-key-here":
         return None
-    if _client is None:
-        _client = genai.Client(api_key=GEMINI_API_KEY)
-    return _client
+    if _gemini_client is None:
+        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+    return _gemini_client
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None:
+        _http_client = httpx.AsyncClient(timeout=10.0)
+    return _http_client
 
 
 async def close_ai_client() -> None:
-    global _client
-    if _client is not None:
+    global _gemini_client, _http_client
+    if _gemini_client is not None:
         try:
-            await _client.aio.aclose()
+            await _gemini_client.aio.aclose()
         except Exception:
             pass
-        _client = None
+        _gemini_client = None
+    if _http_client is not None:
+        try:
+            await _http_client.aclose()
+        except Exception:
+            pass
+        _http_client = None
 
 
 def _parse_json_text(raw_text: str) -> dict:
@@ -65,8 +107,9 @@ async def _call_gemini(
     json_mode: bool = False,
     timeout_seconds: float = 8.0,
 ) -> str | None:
-    client = _get_client()
-    if client is None:
+    global _gemini_backoff_until
+    client = _get_gemini_client()
+    if client is None or time.monotonic() < _gemini_backoff_until:
         return None
 
     config_kwargs: dict = {
@@ -89,8 +132,100 @@ async def _call_gemini(
         text = (response.text or "").strip()
         return text or None
     except Exception as exc:
-        print(f"[ai_service] Gemini call failed: {exc}")
+        err_text = str(exc)
+        if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
+            _gemini_backoff_until = time.monotonic() + QUOTA_BACKOFF_SECONDS
+            print(
+                f"[ai_service] Gemini 429 hit; failing over to Groq for {int(QUOTA_BACKOFF_SECONDS)}s"
+            )
+        else:
+            print(f"[ai_service] Gemini call failed: {exc}")
         return None
+
+
+async def _call_groq(
+    system_instruction: str,
+    prompt: str,
+    *,
+    temperature: float = 0.0,
+    max_output_tokens: int = 200,
+    json_mode: bool = False,
+    timeout_seconds: float = 8.0,
+) -> str | None:
+    global _groq_backoff_until
+    if not GROQ_API_KEY or time.monotonic() < _groq_backoff_until:
+        return None
+
+    payload: dict = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": temperature,
+        "max_completion_tokens": max(max_output_tokens * 3, 512),
+    }
+    if "gpt-oss" in GROQ_MODEL:
+        payload["reasoning_effort"] = "low"
+        payload["reasoning_format"] = "hidden"
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    try:
+        client = _get_http_client()
+        resp = await client.post(
+            GROQ_CHAT_URL,
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=timeout_seconds,
+        )
+        if resp.status_code == 429:
+            _groq_backoff_until = time.monotonic() + QUOTA_BACKOFF_SECONDS
+            print(f"[ai_service] Groq 429 hit; backing off for {int(QUOTA_BACKOFF_SECONDS)}s")
+            return None
+        resp.raise_for_status()
+        data = resp.json()
+        content = (
+            data.get("choices", [{}])[0].get("message", {}).get("content") or ""
+        ).strip()
+        return content or None
+    except Exception as exc:
+        print(f"[ai_service] Groq call failed: {exc}")
+        return None
+
+
+async def _call_llm(
+    system_instruction: str,
+    prompt: str,
+    *,
+    temperature: float = 0.0,
+    max_output_tokens: int = 200,
+    json_mode: bool = False,
+    timeout_seconds: float = 8.0,
+) -> str | None:
+    """Primary: Gemini. Automatic cloud failover: Groq."""
+    text = await _call_gemini(
+        system_instruction,
+        prompt,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        json_mode=json_mode,
+        timeout_seconds=timeout_seconds,
+    )
+    if text:
+        return text
+
+    return await _call_groq(
+        system_instruction,
+        prompt,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        json_mode=json_mode,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 # --- M6(a): One-line ball commentary (ball data ONLY, non-blocking) ---
@@ -118,29 +253,68 @@ def _fallback_ball_commentary(ball: dict) -> str:
     bowler = ball["bowler"]
     if ball["is_wicket"]:
         wtype = ball["wicket_type"] or "out"
-        return f"WICKET! {bowler} dismisses {batter} ({wtype})."
+        return random.choice([
+            f"WICKET! {bowler} strikes — {batter} departs ({wtype}).",
+            f"OUT! {batter} is gone ({wtype}) off {bowler}'s delivery.",
+        ])
     if ball["extra_type"] == "wide":
-        return f"Wide called against {bowler}, {ball['total_runs']} extra added."
+        return f"Strays down the leg side — wide from {bowler}, {ball['total_runs']} extra."
     if ball["extra_type"] == "noball":
-        return f"No-ball from {bowler}! {ball['total_runs']} run(s) off the delivery."
+        return f"Overstepped! No-ball from {bowler}, {ball['total_runs']} run(s) off the ball."
     runs = ball["runs_batter"]
     if runs == 6:
-        return f"SIX! {batter} launches {bowler} straight over the rope!"
+        return random.choice([
+            f"SIX! {batter} launches {bowler} clean over the boundary!",
+            f"HUGE SIX! {batter} clears the rope with ease off {bowler}.",
+        ])
     if runs == 4:
-        return f"FOUR! {batter} threads it past the field off {bowler}."
+        return random.choice([
+            f"FOUR! {batter} threads the gap crisply off {bowler}.",
+            f"BOUNDARY! {batter} punches {bowler} away for four.",
+        ])
     if runs == 0:
-        return f"Dot ball — {bowler} keeps {batter} quiet."
-    return f"{batter} picks up {runs} run(s) off {bowler}."
+        return random.choice([
+            f"Dot ball — {bowler} hits a tight line to keep {batter} quiet.",
+            f"No run as {batter} defends solidly back to {bowler}.",
+            f"Tight delivery from {bowler}, {batter} can't beat the infield.",
+        ])
+    if runs == 1:
+        return random.choice([
+            f"{batter} taps {bowler} into the gap for a quick single.",
+            f"Worked away off the pads for one run by {batter}.",
+        ])
+    return f"{batter} pushes into the outfield off {bowler} and comes back for {runs}."
+
+
+def _should_use_llm_for_ball(ball: dict) -> bool:
+    global _last_commentary_llm_ts
+    if not _is_match_active(ball["match_id"]):
+        return False
+
+    now = time.monotonic()
+    min_gap = (
+        COMMENTARY_EVENT_INTERVAL_SECONDS
+        if ball["is_wicket"] or ball["runs_batter"] in (4, 6)
+        else COMMENTARY_MIN_INTERVAL_SECONDS
+    )
+    if (now - _last_commentary_llm_ts) < min_gap:
+        return False
+
+    _last_commentary_llm_ts = now
+    return True
 
 
 async def generate_ball_commentary(ball: dict) -> str:
+    if not _should_use_llm_for_ball(ball):
+        return _fallback_ball_commentary(ball)
+
     ball_only = build_ball_commentary_input(ball)
     system = (
         "You are a live cricket commentator. Write exactly ONE short, vivid sentence "
         "(max 22 words) describing this single ball. Use ONLY the facts in the JSON. "
         "Do NOT mention match totals, scores, targets, or anything not in the JSON."
     )
-    text = await _call_gemini(
+    text = await _call_llm(
         system,
         json.dumps(ball_only),
         temperature=0.6,
@@ -149,7 +323,6 @@ async def generate_ball_commentary(ball: dict) -> str:
     )
     if not text:
         return _fallback_ball_commentary(ball)
-    # Keep strictly single-line
     return " ".join(text.splitlines()).strip()
 
 
@@ -186,7 +359,7 @@ async def moderate_chat_message(text: str) -> tuple[bool, str]:
         "'Australia is getting crushed!', 'Bowled him!'). "
         "BLOCK profanity, slurs, hate speech, personal insults/harassment, threats, or explicit abuse."
     )
-    raw = await _call_gemini(
+    raw = await _call_llm(
         system,
         f"Chat message: {json.dumps(text)}",
         temperature=0.0,
@@ -195,7 +368,6 @@ async def moderate_chat_message(text: str) -> tuple[bool, str]:
         timeout_seconds=4.0,
     )
     if not raw:
-        # Local regex check in chat.py already ran; fail open only on API timeout
         return True, "ok"
 
     try:
@@ -245,18 +417,18 @@ def build_ask_snapshot(state: dict, cycle_balls: list[dict]) -> dict:
 
 
 def _fallback_grounded_answer(question: str, state: dict) -> str:
-    """Deterministic backup answerer if Gemini is unavailable; never guesses."""
+    """Deterministic backup answerer if both LLM providers are unavailable; never guesses."""
     q = question.lower()
-    if "top scorer" in q or "most runs" in q or "highest scorer" in q:
+    if "top scorer" in q or "most runs" in q or "highest scorer" in q or "best batter" in q:
         top = state.get("match_top_scorer")
         if not top:
             return "No runs have been recorded in this match yet."
         return f"The top scorer is {top['name']} with {top['runs']} runs off {top['balls']} balls."
-    if "top bowler" in q or "most wickets" in q:
+    if "top bowler" in q or "best bowler" in q or "most wickets" in q or "leading bowler" in q:
         top = state.get("match_top_bowler")
         if not top:
             return "No bowling figures have been recorded in this match yet."
-        return f"The leading bowler is {top['name']} with {top['wickets']} wicket(s) for {top['runs_conceded']} runs in {top['overs']} overs."
+        return f"The best bowler so far is {top['name']} with {top['wickets']} wicket(s) for {top['runs_conceded']} runs in {top['overs']} overs."
     if "score" in q or "run rate" in q:
         inn = state["innings_1"] if state["current_innings"] == 1 else state["innings_2"]
         return (
@@ -284,7 +456,7 @@ async def answer_match_question(question: str, state: dict, cycle_balls: list[di
     )
     prompt = f"MATCH_DATA:\n{json.dumps(snapshot)}\n\nQUESTION: {question}"
 
-    text = await _call_gemini(
+    text = await _call_llm(
         system,
         prompt,
         temperature=0.0,
@@ -298,6 +470,7 @@ async def answer_match_question(question: str, state: dict, cycle_balls: list[di
 
 @router.post("/{match_id}/ask")
 async def ask_the_match(match_id: str, body: AskRequest):
+    touch_activity(match_id)
     question = body.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty")
@@ -316,28 +489,30 @@ async def ask_the_match(match_id: str, body: AskRequest):
 async def handle_innings_summary(
     match_id: str, cycle: int, innings: int, innings_summary: dict
 ) -> None:
-    system = (
-        "You are a cricket analyst. Given one innings JSON summary, return JSON ONLY: "
-        '{"highlights": ["point 1", "point 2", "point 3"]}. '
-        "Each highlight must be 1 short factual sentence grounded ONLY in the provided stats."
-    )
-    raw = await _call_gemini(
-        system,
-        json.dumps(innings_summary),
-        temperature=0.3,
-        max_output_tokens=220,
-        json_mode=True,
-        timeout_seconds=8.0,
-    )
-
     highlights: list[str] = []
-    if raw:
-        try:
-            parsed = _parse_json_text(raw)
-            if isinstance(parsed.get("highlights"), list):
-                highlights = [str(h).strip() for h in parsed["highlights"][:3] if str(h).strip()]
-        except Exception:
-            highlights = []
+    if _is_match_active(match_id):
+        system = (
+            "You are a cricket analyst. Given one innings JSON summary, return JSON ONLY: "
+            '{"highlights": ["point 1", "point 2", "point 3"]}. '
+            "Each highlight must be 1 short factual sentence grounded ONLY in the provided stats."
+        )
+        raw = await _call_llm(
+            system,
+            json.dumps(innings_summary),
+            temperature=0.3,
+            max_output_tokens=220,
+            json_mode=True,
+            timeout_seconds=8.0,
+        )
+        if raw:
+            try:
+                parsed = _parse_json_text(raw)
+                if isinstance(parsed.get("highlights"), list):
+                    highlights = [
+                        str(h).strip() for h in parsed["highlights"][:3] if str(h).strip()
+                    ]
+            except Exception:
+                highlights = []
 
     if len(highlights) < 3:
         top_bat = innings_summary.get("top_scorer")
@@ -376,6 +551,7 @@ async def handle_innings_summary(
 
 @router.get("/{match_id}/summaries")
 async def get_innings_summaries(match_id: str):
+    touch_activity(match_id)
     pool = db.get_pool()
     row = await pool.fetchrow(
         "SELECT current_cycle FROM matches WHERE id = $1", match_id

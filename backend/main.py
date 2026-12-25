@@ -94,6 +94,7 @@ async def list_matches():
 
 @app.get("/api/matches/{match_id}")
 async def get_match(match_id: str):
+    ai_service.touch_activity(match_id)
     match, cycle_balls = await simulator.fetch_match_and_cycle_balls(match_id)
     if match is None:
         raise HTTPException(status_code=404, detail="Match not found")
@@ -117,6 +118,7 @@ async def _fetch_balls_since(match_id: str, since: int) -> list[dict]:
 
 @app.get("/api/matches/{match_id}/balls")
 async def get_balls(match_id: str, since: int = Query(default=0, ge=0)):
+    ai_service.touch_activity(match_id)
     pool = db.get_pool()
     exists = await pool.fetchval("SELECT 1 FROM matches WHERE id = $1", match_id)
     if not exists:
@@ -128,6 +130,7 @@ async def get_balls(match_id: str, since: int = Query(default=0, ge=0)):
 
 @app.post("/api/matches/{match_id}/simulate")
 async def simulate_ball(match_id: str, _admin: dict = Depends(auth.require_admin)):
+    ai_service.touch_activity(match_id)
     ball = await simulator.simulate_next_ball(match_id)
     if ball is None:
         raise HTTPException(status_code=404, detail="Match not found")
