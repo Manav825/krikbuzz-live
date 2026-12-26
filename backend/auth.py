@@ -78,26 +78,26 @@ def format_user(row: asyncpg.Record) -> dict:
 # --- Startup helper: create 1 admin from .env ---
 
 async def seed_admin() -> None:
-    admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
-    admin_password = os.getenv("ADMIN_PASSWORD", "")
+    admin_email = os.getenv("ADMIN_EMAIL", "admin@krikbuzz.com").strip().lower()
+    admin_password = os.getenv("ADMIN_PASSWORD", "admin123")
     admin_name = os.getenv("ADMIN_NAME", "Match Admin").strip()
 
-    if not admin_email or not admin_password:
-        return
-
-    password_hash = hash_password(admin_password)
+    password_hash = hash_password(admin_password)  # keep your existing bcrypt helper name
     pool = db.get_pool()
     await pool.execute(
         """
         INSERT INTO users (name, email, password_hash, role)
         VALUES ($1, $2, $3, 'admin')
-        ON CONFLICT (email) DO NOTHING
+        ON CONFLICT (email)
+        DO UPDATE SET
+            name = EXCLUDED.name,
+            password_hash = EXCLUDED.password_hash,
+            role = 'admin'
         """,
         admin_name,
         admin_email,
         password_hash,
     )
-
 
 # --- Reusable guards (FastAPI dependencies) ---
 
