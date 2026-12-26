@@ -1,7 +1,10 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 import ai_service
 import auth
@@ -157,3 +160,24 @@ async def match_websocket(
         hub.disconnect(matchId, client)
     except Exception:
         hub.disconnect(matchId, client)
+
+
+FRONTEND_DIST = (Path(__file__).resolve().parent.parent / "frontend" / "dist").resolve()
+
+if FRONTEND_DIST.exists():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if full_path:
+            candidate = (FRONTEND_DIST / full_path).resolve()
+            if candidate.is_relative_to(FRONTEND_DIST) and candidate.is_file():
+                headers = {"Cache-Control": "no-cache"} if candidate.name == "sw.js" else None
+                return FileResponse(candidate, headers=headers)
+
+        return FileResponse(FRONTEND_DIST / "index.html")
