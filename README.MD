@@ -4,8 +4,8 @@ Real-time cricket match centre with live WebSocket ball streaming, gapless recon
 
 ## Live Deployment
 
-- **Frontend:** `https://[YOUR-FRONTEND-URL]` *(updated on deploy)*
-- **Backend API & Docs:** `https://[YOUR-BACKEND-URL]/docs`
+- **Frontend:** `https://krikbuzz-live-fawn.vercel.app/`
+- **Backend API & Docs:** `https://krikbuzz-live-api-opbu.onrender.com/docs`
 - **Live Match:** `demo` (auto-simulating continuous 5-over India vs Australia cycles)
 - **Demo Fan Account:** Sign up on the page in 5 seconds (any email + 4+ char password)
 
